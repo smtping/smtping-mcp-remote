@@ -209,7 +209,23 @@ async function run(name, a, k) {
   const s = new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 8500, maxRetries: 1 });
   const need = (v, n) => { if (v === undefined || v === null || v === '') throw Object.assign(new Error(`Missing argument: ${n}`), { rpc: -32602 }); };
   switch (name) {
-    case 'verify_email': need(a.email, 'email'); return s.verify(String(a.email));
+    case 'verify_email': {
+      need(a.email, 'email');
+      const email = String(a.email);
+      // Live SMTP checks can be slow on some domains; never let the AI client hit its own timeout.
+      const fast = new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 6500, maxRetries: 0 });
+      try {
+        return await fast.verify(email);
+      } catch (e) {
+        if (e.status && e.status < 500 && e.status !== 408) throw e;
+        const job = await s.bulk.create([email]);
+        try {
+          return { email, ...summarize(await s.bulk.wait(job.jobId, { timeout: 1800, interval: 600 })) };
+        } catch (w) {
+          return { email, job_id: job.jobId, status: 'Processing', next: 'The mail server is slow to answer. Call get_bulk_job with this job_id in about 30 seconds to get the verdict. Not a sign that the address is invalid.' };
+        }
+      }
+    }
     case 'check_threat': need(a.list, 'list'); need(a.email, 'email'); return s.check(String(a.list), String(a.email));
     case 'get_credits': return s.credits();
     case 'get_bulk_job': {

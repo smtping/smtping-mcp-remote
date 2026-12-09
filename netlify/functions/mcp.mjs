@@ -2,7 +2,7 @@
 // Tokens, codes and client ids are AES-GCM sealed with TOKEN_SECRET: no database needed.
 import { Smtping } from '@smtping/sdk';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const MAX_ROWS = 1000;
 const WAIT_MS = 7000; // Netlify synchronous functions stop at 10 s.
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -186,6 +186,12 @@ const TOOLS = [
   { name: 'check_threat', title: 'Check a threat list', annotations: ro,
     description: 'Looks up one address in a single SMTPing threat list: spamtrap, disposable, spambot or complainer.',
     inputSchema: { type: 'object', properties: { list: { type: 'string', enum: ['spamtrap', 'disposable', 'spambot', 'complainer'], description: 'Which list to check' }, email: { type: 'string', description: 'The email address to check' } }, required: ['list', 'email'] } },
+  { name: 'verify_offline', title: 'Offline pre-send check', annotations: ro,
+    description: 'Checks one address using only SMTPing data, without contacting the mail server: syntax, MX, the spamtrap, complainer, blacklisted, spambot, disposable, typo and role lists, then the verdict of an earlier full verification of the same address. Returns status reject with reasons, a recorded verdict with verifiedAt (source history), or unknown. Needs 1 available credit; charges 1 only for a reject or a history verdict, unknown is free.',
+    inputSchema: { type: 'object', properties: { email: { type: 'string', description: 'The email address to check' } }, required: ['email'] } },
+  { name: 'check_catchall', title: 'Check whether a domain is catch-all', annotations: ro,
+    description: 'Tells whether a domain accepts mail for every address (result catchall, not_catchall or unknown), detected the same way as a full verification. Pass a domain, or an email address and only its domain is checked. Costs 1 credit; answers are cached per domain for 7 days (1 hour for unknown) and a cached answer is free. Unknown is never charged.',
+    inputSchema: { type: 'object', properties: { domain: { type: 'string', description: 'The domain to check, e.g. example.com' }, email: { type: 'string', description: 'An email address whose domain should be checked. Ignored when domain is set.' } } } },
   { name: 'get_credits', title: 'Get remaining credits', annotations: ro,
     description: 'Returns the remaining SMTPing credit balance and plan. Free.',
     inputSchema: { type: 'object', properties: {} } },
@@ -227,6 +233,13 @@ async function run(name, a, k) {
       }
     }
     case 'check_threat': need(a.list, 'list'); need(a.email, 'email'); return s.check(String(a.list), String(a.email));
+    case 'verify_offline': need(a.email, 'email'); return s.request('POST', '/verify/offline', { email: String(a.email).trim() });
+    case 'check_catchall': {
+      const d = String(a.domain ?? '').trim();
+      const e = String(a.email ?? '').trim();
+      if (!d && !e) throw Object.assign(new Error('Missing argument: domain or email'), { rpc: -32602 });
+      return s.request('POST', '/checks/catchall', d ? { domain: d } : { email: e });
+    }
     case 'get_credits': return s.credits();
     case 'get_bulk_job': {
       need(a.job_id, 'job_id');

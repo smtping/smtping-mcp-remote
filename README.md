@@ -16,6 +16,8 @@ Transport: Streamable HTTP (stateless, JSON responses). Auth: OAuth 2.1 with PKC
 | `verify_list` | Bulk job, deduplicated, up to 100,000 addresses | 1 credit per unique address |
 | `get_bulk_job` | Progress and results of a bulk job | free |
 | `check_threat` | One lookup in the spamtrap, disposable, spambot or complainer list | 1 credit |
+| `verify_offline` | Pre-send check from SMTPing data only (lists, MX, earlier verdict), no SMTP | 1 credit for a reject or earlier verdict, free when unknown |
+| `check_catchall` | Is this domain catch-all? Cached per domain | 1 credit, free when cached or unknown |
 | `get_credits` | Remaining credits and plan | free |
 
 Unknown results are never charged; 25 free credits per day per account.

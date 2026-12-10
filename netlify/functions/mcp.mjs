@@ -181,12 +181,12 @@ const TOOLS = [
     description: 'Verifies a list of addresses as one SMTPing bulk job (deduplicated, up to 100,000). Lists of 10 or fewer return results directly. Larger lists return a job_id: call get_bulk_job with it until the job has succeeded. Costs 1 credit per unique address.',
     inputSchema: { type: 'object', properties: { emails: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Email addresses to verify' } }, required: ['emails'] } },
   { name: 'get_bulk_job', title: 'Get a bulk job', annotations: ro,
-    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it waits), plus counts_so_far while it runs. Once it has succeeded, returns the results. Free. No job_id? Call list_bulk_jobs first.',
+    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it is Preparing), plus counts_so_far while it runs. Once it has succeeded, returns the results. Free. No job_id? Call list_bulk_jobs first.',
     inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: 'The job_id returned by verify_list or list_bulk_jobs' } }, required: ['job_id'] } },
   { name: 'list_bulk_jobs', title: 'List bulk jobs', annotations: ro,
-    description: 'Lists the SMTPing bulk jobs of this account, newest first, from every source: dashboard uploads, the API, this MCP server and the integrations (n8n and others). Use it to answer "how far along is my list?" or "what is running?" when you have no job_id, for example in a new conversation. Each job has status, processed_emails, total_emails, remaining_emails, queue_position, source and file_name. Filter with status running, queued, succeeded or failed. Free. Call get_bulk_job with a job_id for the counts so far or the results.',
+    description: 'Lists the SMTPing bulk jobs of this account, newest first, from every source: dashboard uploads, the API, this MCP server and the integrations (n8n and others). Use it to answer "how far along is my list?" or "what is running?" when you have no job_id, for example in a new conversation. Each job has status, processed_emails, total_emails, remaining_emails, queue_position, source and file_name. Status is Preparing (waiting to start), Paused, Processing, Succeeded or Failed. Filter with status running, preparing, succeeded or failed. Free. Call get_bulk_job with a job_id for the counts so far or the results.',
     inputSchema: { type: 'object', properties: {
-      status: { type: 'string', enum: ['running', 'queued', 'succeeded', 'failed'], description: 'Only jobs in this state. Omit for every job.' },
+      status: { type: 'string', enum: ['running', 'preparing', 'succeeded', 'failed'], description: 'Only jobs in this state. Omit for every job.' },
       page: { type: 'integer', minimum: 1, description: 'Page number, from 1. Default 1.' },
       page_size: { type: 'integer', minimum: 1, maximum: 100, description: 'Jobs per page, 1-100. Default 20.' } } } },
   { name: 'cancel_bulk_job', title: 'Cancel a bulk job', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -242,10 +242,11 @@ function progressOf(j) {
   return out;
 }
 
-const JOB_FILTERS = ['running', 'queued', 'succeeded', 'failed'];
+const JOB_FILTERS = ['running', 'preparing', 'succeeded', 'failed'];
 
 async function listJobs(s, a) {
-  const status = a.status == null || a.status === '' ? null : String(a.status).toLowerCase();
+  const raw = a.status == null || a.status === '' ? null : String(a.status).toLowerCase();
+  const status = raw === 'queued' ? 'preparing' : raw; // queued: the old name
   if (status && !JOB_FILTERS.includes(status)) throw Object.assign(new Error(`status must be one of: ${JOB_FILTERS.join(', ')}`), { rpc: -32602 });
   const page = Math.max(1, parseInt(a.page ?? 1, 10) || 1);
   const size = Math.min(100, Math.max(1, parseInt(a.page_size ?? 20, 10) || 20));

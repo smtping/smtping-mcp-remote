@@ -189,6 +189,9 @@ const TOOLS = [
       status: { type: 'string', enum: ['running', 'queued', 'succeeded', 'failed'], description: 'Only jobs in this state. Omit for every job.' },
       page: { type: 'integer', minimum: 1, description: 'Page number, from 1. Default 1.' },
       page_size: { type: 'integer', minimum: 1, maximum: 100, description: 'Jobs per page, 1-100. Default 20.' } } } },
+  { name: 'cancel_bulk_job', title: 'Cancel a bulk job', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    description: 'Cancels one SMTPing bulk job. What is spent stays spent: a job that has not started is closed at once with no charge; a running job stops at its next stop point, the addresses already checked are delivered and charged, the others come back as unknown (not checked) and are free. Ask the user before calling it. Calling it twice is harmless. A finished job cannot be cancelled. No job_id? Call list_bulk_jobs first.',
+    inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: 'The job_id returned by verify_list or list_bulk_jobs' } }, required: ['job_id'] } },
   { name: 'check_threat', title: 'Check a threat list', annotations: ro,
     description: 'Looks up one address in a single SMTPing threat list: spamtrap, disposable, spambot or complainer.',
     inputSchema: { type: 'object', properties: { list: { type: 'string', enum: ['spamtrap', 'disposable', 'spambot', 'complainer'], description: 'Which list to check' }, email: { type: 'string', description: 'The email address to check' } }, required: ['list', 'email'] } },
@@ -233,6 +236,7 @@ function progressOf(j) {
     started_at: j.startedAt ?? null,
     finished_at: j.finishedAt ?? null,
     error_message: j.errorMessage ?? null,
+    cancelled: j.cancelled ?? false,
   };
   if (j.summary && j.status === 'Processing') out.counts_so_far = j.summary;
   return out;
@@ -297,6 +301,18 @@ async function run(name, a, k) {
       return { job_id: a.job_id, status: st.status, total_emails: st.totalEmails ?? null, remaining_emails: 0, ...summarize(await s.bulk.results(String(a.job_id))) };
     }
     case 'list_bulk_jobs': return listJobs(s, a);
+    case 'cancel_bulk_job': {
+      need(a.job_id, 'job_id');
+      const id = String(a.job_id);
+      const r = await s.request('POST', `/verify/bulk/${encodeURIComponent(id)}/cancel`);
+      return {
+        job_id: id,
+        status: r?.status ?? null,
+        cancelled: r?.cancelled ?? true,
+        message: r?.message ?? null,
+        next: r?.status === 'Failed' ? 'Closed before any check. Nothing was charged.' : 'Call get_bulk_job with this job_id: once Succeeded it returns the addresses checked.',
+      };
+    }
     case 'verify_list': {
       const emails = Array.isArray(a.emails) ? a.emails.map(String) : [];
       if (!emails.length) throw Object.assign(new Error('emails must be a non-empty array'), { rpc: -32602 });

@@ -2,7 +2,7 @@
 // Tokens, codes and client ids are AES-GCM sealed with TOKEN_SECRET: no database needed.
 import { Smtping } from '@smtping/sdk';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const MAX_ROWS = 1000;
 const WAIT_MS = 7000; // Netlify synchronous functions stop at 10 s.
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -181,8 +181,14 @@ const TOOLS = [
     description: 'Verifies a list of addresses as one SMTPing bulk job (deduplicated, up to 100,000). Lists of 10 or fewer return results directly. Larger lists return a job_id: call get_bulk_job with it until the job has succeeded. Costs 1 credit per unique address.',
     inputSchema: { type: 'object', properties: { emails: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Email addresses to verify' } }, required: ['emails'] } },
   { name: 'get_bulk_job', title: 'Get a bulk job', annotations: ro,
-    description: 'Returns the progress of a SMTPing bulk job, and its results once it has succeeded.',
-    inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: 'The job_id returned by verify_list' } }, required: ['job_id'] } },
+    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it waits), plus counts_so_far while it runs. Once it has succeeded, returns the results. Free. No job_id? Call list_bulk_jobs first.',
+    inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: 'The job_id returned by verify_list or list_bulk_jobs' } }, required: ['job_id'] } },
+  { name: 'list_bulk_jobs', title: 'List bulk jobs', annotations: ro,
+    description: 'Lists the SMTPing bulk jobs of this account, newest first, from every source: dashboard uploads, the API, this MCP server and the integrations (n8n and others). Use it to answer "how far along is my list?" or "what is running?" when you have no job_id, for example in a new conversation. Each job has status, processed_emails, total_emails, remaining_emails, queue_position, source and file_name. Filter with status running, queued, succeeded or failed. Free. Call get_bulk_job with a job_id for the counts so far or the results.',
+    inputSchema: { type: 'object', properties: {
+      status: { type: 'string', enum: ['running', 'queued', 'succeeded', 'failed'], description: 'Only jobs in this state. Omit for every job.' },
+      page: { type: 'integer', minimum: 1, description: 'Page number, from 1. Default 1.' },
+      page_size: { type: 'integer', minimum: 1, maximum: 100, description: 'Jobs per page, 1-100. Default 20.' } } } },
   { name: 'check_threat', title: 'Check a threat list', annotations: ro,
     description: 'Looks up one address in a single SMTPing threat list: spamtrap, disposable, spambot or complainer.',
     inputSchema: { type: 'object', properties: { list: { type: 'string', enum: ['spamtrap', 'disposable', 'spambot', 'complainer'], description: 'Which list to check' }, email: { type: 'string', description: 'The email address to check' } }, required: ['list', 'email'] } },
@@ -208,6 +214,49 @@ function summarize(rows) {
     total: rows.length, bands, statuses,
     results: rows.slice(0, MAX_ROWS).map((r) => ({ email: r.email, status: r.status, band: r.band })),
     ...(rows.length > MAX_ROWS ? { note: `Only the first ${MAX_ROWS} rows are shown. Export the full CSV from the SMTPing dashboard.` } : {}),
+  };
+}
+
+// Progress of one job in the tool's snake_case shape. The counts are what the API says, never a guess.
+function progressOf(j) {
+  const out = {
+    job_id: j.jobId,
+    status: j.status,
+    progress: j.progress ?? null,
+    processed_emails: j.processedEmails ?? 0,
+    total_emails: j.totalEmails ?? null,
+    remaining_emails: j.remainingEmails ?? null,
+    queue_position: j.queuePosition ?? null,
+    source: j.source ?? null,
+    file_name: j.fileName ?? null,
+    created_at: j.createdAt ?? null,
+    started_at: j.startedAt ?? null,
+    finished_at: j.finishedAt ?? null,
+    error_message: j.errorMessage ?? null,
+  };
+  if (j.summary && j.status === 'Processing') out.counts_so_far = j.summary;
+  return out;
+}
+
+const JOB_FILTERS = ['running', 'queued', 'succeeded', 'failed'];
+
+async function listJobs(s, a) {
+  const status = a.status == null || a.status === '' ? null : String(a.status).toLowerCase();
+  if (status && !JOB_FILTERS.includes(status)) throw Object.assign(new Error(`status must be one of: ${JOB_FILTERS.join(', ')}`), { rpc: -32602 });
+  const page = Math.max(1, parseInt(a.page ?? 1, 10) || 1);
+  const size = Math.min(100, Math.max(1, parseInt(a.page_size ?? 20, 10) || 20));
+  const q = new URLSearchParams();
+  if (status) q.set('status', status);
+  q.set('page', String(page));
+  q.set('pageSize', String(size));
+  const r = await s.request('GET', `/verify/bulk?${q}`);
+  const jobs = (r && r.items) || [];
+  return {
+    page: r?.page ?? page,
+    total_pages: r?.totalPages ?? 1,
+    total_count: r?.totalCount ?? jobs.length,
+    jobs: jobs.map(progressOf),
+    ...(r?.totalPages > (r?.page ?? page) ? { next: `More jobs: call list_bulk_jobs with page ${(r?.page ?? page) + 1}.` } : {}),
   };
 }
 
@@ -244,9 +293,10 @@ async function run(name, a, k) {
     case 'get_bulk_job': {
       need(a.job_id, 'job_id');
       const st = await s.bulk.get(String(a.job_id));
-      if (st.status !== 'Succeeded') return st;
-      return { job_id: a.job_id, status: st.status, ...summarize(await s.bulk.results(String(a.job_id))) };
+      if (st.status !== 'Succeeded') return progressOf({ ...st, jobId: String(a.job_id) });
+      return { job_id: a.job_id, status: st.status, total_emails: st.totalEmails ?? null, remaining_emails: 0, ...summarize(await s.bulk.results(String(a.job_id))) };
     }
+    case 'list_bulk_jobs': return listJobs(s, a);
     case 'verify_list': {
       const emails = Array.isArray(a.emails) ? a.emails.map(String) : [];
       if (!emails.length) throw Object.assign(new Error('emails must be a non-empty array'), { rpc: -32602 });

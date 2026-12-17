@@ -175,13 +175,13 @@ async function token(req) {
 const ro = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 const TOOLS = [
   { name: 'verify_email', title: 'Verify an email address', annotations: ro,
-    description: 'Verifies one email address with SMTPing. Returns a status (valid, invalid, catch_all, spamtrap, disposable, risky, risky_legacy, etc.) and a band: safe (send), avoid (remove) or judgement (your call). Status risky: the address was checked, but nothing proves that the mailbox exists or not. Status unknown: it could not be checked this time, and is free. Costs 1 credit.',
+    description: 'Verifies one email address with SMTPing. Returns a status (valid, invalid, catchall, spamtrap, disposable, risky, risky_legacy, etc.) and a band: safe (send), avoid (remove) or judgement (your call). Status catchall: the domain accepts every address and this one could not be confirmed. Status risky: the address was checked, but nothing proves that the mailbox exists or not. Status unknown: it could not be checked this time, and is free. catchAllDomain (yes, no or unknown) tells whether the domain accepts every address; catchAllResolved is true when it does and the address still got a clear verdict, valid or invalid. When they are missing, they are not known. Costs 1 credit.',
     inputSchema: { type: 'object', properties: { email: { type: 'string', description: 'The email address to verify' } }, required: ['email'] } },
   { name: 'verify_list', title: 'Verify a list of email addresses', annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     description: 'Verifies a list of addresses as one SMTPing bulk job (deduplicated, up to 100,000). Lists of 10 or fewer return results directly. Larger lists return a job_id: call get_bulk_job with it until the job has succeeded. Costs 1 credit per unique address.',
     inputSchema: { type: 'object', properties: { emails: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Email addresses to verify' } }, required: ['emails'] } },
   { name: 'get_bulk_job', title: 'Get a bulk job', annotations: ro,
-    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it is Preparing), plus counts_so_far while it runs (there, risky is the total of everything not valid, invalid or unknown; riskyBreakdown.riskyVerdict is the risky status alone and is already in that total). Once it has succeeded, returns the results. Free. No job_id? Call list_bulk_jobs first.',
+    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it is Preparing), plus counts_so_far while it runs (there, risky is the total of everything not valid, invalid or unknown; riskyBreakdown.riskyVerdict is the risky status alone and is already in that total). Once it has succeeded, returns the results, with catchAllResolvedValid and catchAllResolvedInvalid when known: addresses on catch-all domains that still got a clear verdict, already included in valid and invalid. Free. No job_id? Call list_bulk_jobs first.',
     inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: 'The job_id returned by verify_list or list_bulk_jobs' } }, required: ['job_id'] } },
   { name: 'list_bulk_jobs', title: 'List bulk jobs', annotations: ro,
     description: 'Lists the SMTPing bulk jobs of this account, newest first, from every source: dashboard uploads, the API, this MCP server and the integrations (n8n and others). Use it to answer "how far along is my list?" or "what is running?" when you have no job_id, for example in a new conversation. Each job has status, processed_emails, total_emails, remaining_emails, queue_position, source and file_name. Status is Preparing (waiting to start), Paused, Processing, Succeeded or Failed. Filter with status running, preparing, succeeded or failed. Free. Call get_bulk_job with a job_id for the counts so far or the results.',
@@ -206,6 +206,11 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} } },
 ];
 
+// Catch-all facts: only what the API sent. Absent or null means not known, so the key is left out.
+const ROW_FACTS = ['catchAllDomain', 'catchAllResolved'];
+const JOB_FACTS = ['catchAllResolvedValid', 'catchAllResolvedInvalid'];
+const known = (o, keys) => Object.fromEntries(keys.filter((k) => o?.[k] != null).map((k) => [k, o[k]]));
+
 function summarize(rows) {
   const bands = { safe: 0, avoid: 0, judgement: 0 };
   const statuses = {};
@@ -215,7 +220,7 @@ function summarize(rows) {
   }
   return {
     total: rows.length, bands, statuses,
-    results: rows.slice(0, MAX_ROWS).map((r) => ({ email: r.email, status: r.status, band: r.band })),
+    results: rows.slice(0, MAX_ROWS).map((r) => ({ email: r.email, status: r.status, band: r.band, ...known(r, ROW_FACTS) })),
     ...(rows.length > MAX_ROWS ? { note: `Only the first ${MAX_ROWS} rows are shown. Export the full CSV from the SMTPing dashboard.` } : {}),
   };
 }
@@ -299,7 +304,7 @@ async function run(name, a, k) {
       need(a.job_id, 'job_id');
       const st = await s.bulk.get(String(a.job_id));
       if (st.status !== 'Succeeded') return progressOf({ ...st, jobId: String(a.job_id) });
-      return { job_id: a.job_id, status: st.status, total_emails: st.totalEmails ?? null, remaining_emails: 0, ...summarize(await s.bulk.results(String(a.job_id))) };
+      return { job_id: a.job_id, status: st.status, total_emails: st.totalEmails ?? null, remaining_emails: 0, ...known(st.summary, JOB_FACTS), ...summarize(await s.bulk.results(String(a.job_id))) };
     }
     case 'list_bulk_jobs': return listJobs(s, a);
     case 'cancel_bulk_job': {

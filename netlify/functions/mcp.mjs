@@ -1,6 +1,7 @@
 // SMTPing remote MCP server (Streamable HTTP, stateless) with OAuth 2.1 + PKCE.
 // Tokens, codes and client ids are AES-GCM sealed with TOKEN_SECRET: no database needed.
 import { Smtping } from '@smtping/sdk';
+import { SYNC_TOOLS, runSyncTool } from '../../lib/sync-tools.mjs';
 
 const VERSION = '1.3.0';
 const MAX_ROWS = 1000;
@@ -204,6 +205,7 @@ const TOOLS = [
   { name: 'get_credits', title: 'Get remaining credits', annotations: ro,
     description: 'Returns the remaining SMTPing credit balance and plan. Free.',
     inputSchema: { type: 'object', properties: {} } },
+  ...SYNC_TOOLS,
 ];
 
 // Catch-all facts: only what the API sent. Absent or null means not known, so the key is left out.
@@ -332,6 +334,8 @@ async function run(name, a, k) {
       }
     }
   }
+  const sync = await runSyncTool(name, a, (...r) => s.request(...r));
+  if (sync !== undefined) return sync;
   throw Object.assign(new Error(`Unknown tool: ${name}`), { rpc: -32602 });
 }
 

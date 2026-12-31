@@ -103,6 +103,13 @@ test('a running job gives its job_id', async () => {
   assert.ok(r.job_id);
 });
 
+test('verify_list never sends the list twice', async () => {
+  const emails = Array.from({ length: 11 }, (_, i) => `u${i}@example.com`);
+  api.state.failCreate = 502;
+  await refused('verify_list', { emails }, /list_bulk_jobs before trying again/);
+  assert.equal(api.state.creates.length, 1);
+});
+
 test('verify_list still works', async () => {
   assert.equal((await call('verify_list', { emails: ['a@example.com'] })).total, 1);
   const big = await call('verify_list', { emails: Array.from({ length: 1200 }, (_, i) => `u${i}@example.com`) });

@@ -1,9 +1,11 @@
 // SMTPing remote MCP server (Streamable HTTP, stateless) with OAuth 2.1 + PKCE.
 // Tokens, codes and client ids are AES-GCM sealed with TOKEN_SECRET: no database needed.
 import { Smtping } from '@smtping/sdk';
+import { extractEmails } from '../../lib/emails.mjs';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const MAX_ROWS = 1000;
+const TEXT_ROWS = 100; // rows shown right after verify_text; the rest through get_bulk_job
 const WAIT_MS = 7000; // Netlify synchronous functions stop at 10 s.
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const ACCESS_TTL = 7 * 24 * 3600;
@@ -106,12 +108,12 @@ function consent(p, client, error = '') {
     .map((k) => `<input type="hidden" name="${k}" value="${esc(p[k])}">`).join('');
   return page('Connect', `<h1>Connect ${esc(client.n)} to SMTPing</h1>
 <p>${esc(client.n)} will be able to:</p>
-<ul><li>verify email addresses and lists with your credits</li><li>check spamtrap, disposable, spambot and complainer lists</li><li>read your credit balance</li></ul>
+<ul><li>verify email addresses and lists with your pings</li><li>check spamtrap, disposable, spambot and complainer lists</li><li>read your ping balance</li></ul>
 ${error ? `<div class="err">${esc(error)}</div>` : ''}
 <form method="post">${hidden}
 <label for="k">Your SMTPing API key</label>
 <input id="k" type="password" name="api_key" autocomplete="off" required autofocus>
-<p class="hint">Find it in <a href="https://app.smtping.com" target="_blank" rel="noopener">app.smtping.com</a>, under API keys. No account yet? <a href="https://app.smtping.com/register" target="_blank" rel="noopener">Create one free</a> (25 free credits per day).</p>
+<p class="hint">Find it in <a href="https://app.smtping.com" target="_blank" rel="noopener">app.smtping.com</a>, under API keys. No account yet? <a href="https://app.smtping.com/register" target="_blank" rel="noopener">Create one free</a> (25 free pings per day).</p>
 <div class="row"><button type="submit" name="decision" value="deny" class="alt" formnovalidate>Cancel</button><button type="submit" name="decision" value="allow">Connect</button></div></form>
 <p class="note">Your key is encrypted inside the access token and never stored by this server. To disconnect, remove the connector in your AI app or rotate the key in SMTPing.</p>`);
 }
@@ -172,17 +174,25 @@ async function token(req) {
 }
 
 // ── MCP tools ──
+const BANDS = ['safe', 'avoid', 'judgement'];
 const ro = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 const TOOLS = [
   { name: 'verify_email', title: 'Verify an email address', annotations: ro,
-    description: 'Verifies one email address with SMTPing. Returns a status (valid, invalid, catchall, spamtrap, disposable, risky, risky_legacy, etc.) and a band: safe (send), avoid (remove) or judgement (your call). Status catchall: the domain accepts every address and this one could not be confirmed. Status risky: the address was checked, but nothing proves that the mailbox exists or not. Status unknown: it could not be checked this time, and is free. catchAllDomain (yes, no or unknown) tells whether the domain accepts every address; catchAllResolved is true when it does and the address still got a clear verdict, valid or invalid. When they are missing, they are not known. Costs 1 credit.',
+    description: 'Verifies one email address with SMTPing. Returns a status (valid, invalid, catchall, spamtrap, disposable, risky, risky_legacy, etc.) and a band: safe (send), avoid (remove) or judgement (your call). Status catchall: the domain accepts every address and this one could not be confirmed. Status risky: the address was checked, but nothing proves that the mailbox exists or not. Status unknown: it could not be checked this time, and is free. Status allowlisted: the address is on your own allow list; band safe, free. catchAllDomain (yes, no or unknown) tells whether the domain accepts every address; catchAllResolved is true when it does and the address still got a clear verdict, valid or invalid. When they are missing, they are not known. Costs 1 ping.',
     inputSchema: { type: 'object', properties: { email: { type: 'string', description: 'The email address to verify' } }, required: ['email'] } },
   { name: 'verify_list', title: 'Verify a list of email addresses', annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    description: 'Verifies a list of addresses as one SMTPing bulk job (deduplicated, up to 100,000). Lists of 10 or fewer return results directly. Larger lists return a job_id: call get_bulk_job with it until the job has succeeded. Costs 1 credit per unique address.',
+    description: 'Verifies a list of addresses as one SMTPing bulk job (deduplicated, up to 100,000). Lists of 10 or fewer return results directly. Larger lists return a job_id: call get_bulk_job with it until the job has succeeded. Costs 1 ping per unique address.',
     inputSchema: { type: 'object', properties: { emails: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Email addresses to verify' } }, required: ['emails'] } },
+  { name: 'verify_text', title: 'Verify the addresses of a text or CSV', annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    description: `Verifies every email address found in raw text or CSV content as one SMTPing bulk job. Use it instead of verify_list when the addresses are in a file or a pasted text: pass the content as it is, no need to list the addresses. Any layout works: all columns are read and duplicates are removed. For a file too large for one call, split it and call once per part. Returns total_emails and duplicates_removed, then the totals and the first ${TEXT_ROWS} rows if the job finishes at once, otherwise a job_id: call get_bulk_job with it until the job has succeeded. Costs 1 ping per unique address; unknown and allowlisted are free. A content with no address costs nothing.`,
+    inputSchema: { type: 'object', properties: { content: { type: 'string', description: 'The raw text or CSV content that holds the addresses' } }, required: ['content'] } },
   { name: 'get_bulk_job', title: 'Get a bulk job', annotations: ro,
-    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it is Preparing), plus counts_so_far while it runs (there, risky is the total of everything not valid, invalid or unknown; riskyBreakdown.riskyVerdict is the risky status alone and is already in that total). Once it has succeeded, returns the results, with catchAllResolvedValid and catchAllResolvedInvalid when known: addresses on catch-all domains that still got a clear verdict, already included in valid and invalid. Free. No job_id? Call list_bulk_jobs first.',
-    inputSchema: { type: 'object', properties: { job_id: { type: 'string', description: 'The job_id returned by verify_list or list_bulk_jobs' } }, required: ['job_id'] } },
+    description: 'Answers "how far along is my list?" for one SMTPing bulk job: status, processed_emails, total_emails and remaining_emails (and queue_position while it is Preparing), plus counts_so_far while it runs (there, risky is the total of everything not valid, invalid or unknown; riskyBreakdown.riskyVerdict is the risky status alone and is already in that total). Once it has succeeded, returns the results, up to 1000 rows per call: while next_offset is not null, call again with offset = next_offset to read the rest. band returns only the safe, avoid or judgement rows; the totals still cover the whole list. Comes with catchAllResolvedValid and catchAllResolvedInvalid when known: addresses on catch-all domains that still got a clear verdict, already included in valid and invalid. Free. No job_id? Call list_bulk_jobs first.',
+    inputSchema: { type: 'object', properties: {
+      job_id: { type: 'string', description: 'The job_id returned by verify_text, verify_list or list_bulk_jobs' },
+      offset: { type: 'integer', minimum: 0, description: 'First row to return, from 0. Default 0. Pass the next_offset of the previous call.' },
+      limit: { type: 'integer', minimum: 1, maximum: MAX_ROWS, description: `Rows to return, 1-${MAX_ROWS}. Default ${MAX_ROWS}.` },
+      band: { type: 'string', enum: BANDS, description: 'Only the rows of this band. Omit for every row.' } }, required: ['job_id'] } },
   { name: 'list_bulk_jobs', title: 'List bulk jobs', annotations: ro,
     description: 'Lists the SMTPing bulk jobs of this account, newest first, from every source: dashboard uploads, the API, this MCP server and the integrations (n8n and others). Use it to answer "how far along is my list?" or "what is running?" when you have no job_id, for example in a new conversation. Each job has status, processed_emails, total_emails, remaining_emails, queue_position, source and file_name. Status is Preparing (waiting to start), Paused, Processing, Succeeded or Failed. Filter with status running, preparing, succeeded or failed. Free. Call get_bulk_job with a job_id for the counts so far or the results.',
     inputSchema: { type: 'object', properties: {
@@ -196,13 +206,13 @@ const TOOLS = [
     description: 'Looks up one address in a single SMTPing threat list: spamtrap, disposable, spambot or complainer.',
     inputSchema: { type: 'object', properties: { list: { type: 'string', enum: ['spamtrap', 'disposable', 'spambot', 'complainer'], description: 'Which list to check' }, email: { type: 'string', description: 'The email address to check' } }, required: ['list', 'email'] } },
   { name: 'verify_offline', title: 'Offline pre-send check', annotations: ro,
-    description: 'Checks one address using only SMTPing data, without contacting the mail server: syntax, MX, the spamtrap, complainer, blacklisted, spambot, disposable, typo and role lists, then the verdict of an earlier full verification of the same address. Returns status reject with reasons, a recorded verdict with verifiedAt (source history), or unknown. Needs 1 available credit; charges 1 only for a reject or a history verdict, unknown is free.',
+    description: 'Checks one address using only SMTPing data, without contacting the mail server: syntax, MX, the spamtrap, complainer, blacklisted, spambot, disposable, typo and role lists, then the verdict of an earlier full verification of the same address. Returns status reject with reasons, a recorded verdict with verifiedAt (source history), or unknown. Needs 1 available ping; charges 1 only for a reject or a history verdict, unknown is free.',
     inputSchema: { type: 'object', properties: { email: { type: 'string', description: 'The email address to check' } }, required: ['email'] } },
   { name: 'check_catchall', title: 'Check whether a domain is catch-all', annotations: ro,
-    description: 'Tells whether a domain accepts mail for every address (result catchall, not_catchall or unknown), detected the same way as a full verification. Pass a domain, or an email address and only its domain is checked. Costs 1 credit; answers are cached per domain for 7 days (1 hour for unknown) and a cached answer is free. Unknown is never charged.',
+    description: 'Tells whether a domain accepts mail for every address (result catchall, not_catchall or unknown), detected the same way as a full verification. Pass a domain, or an email address and only its domain is checked. Costs 1 ping; answers are cached per domain for 7 days (1 hour for unknown) and a cached answer is free. Unknown is never charged.',
     inputSchema: { type: 'object', properties: { domain: { type: 'string', description: 'The domain to check, e.g. example.com' }, email: { type: 'string', description: 'An email address whose domain should be checked. Ignored when domain is set.' } } } },
-  { name: 'get_credits', title: 'Get remaining credits', annotations: ro,
-    description: 'Returns the remaining SMTPing credit balance and plan. Free.',
+  { name: 'get_credits', title: 'Get remaining pings', annotations: ro,
+    description: 'Returns the remaining SMTPing ping balance and plan. Free.',
     inputSchema: { type: 'object', properties: {} } },
 ];
 
@@ -211,17 +221,26 @@ const ROW_FACTS = ['catchAllDomain', 'catchAllResolved'];
 const JOB_FACTS = ['catchAllResolvedValid', 'catchAllResolvedInvalid'];
 const known = (o, keys) => Object.fromEntries(keys.filter((k) => o?.[k] != null).map((k) => [k, o[k]]));
 
-function summarize(rows) {
+// One page of rows. The totals always cover the whole list; band filters the rows only.
+function summarize(rows, { offset = 0, limit = MAX_ROWS, band } = {}) {
   const bands = { safe: 0, avoid: 0, judgement: 0 };
   const statuses = {};
   for (const r of rows) {
     if (bands[r.band] != null) bands[r.band]++;
     statuses[r.status] = (statuses[r.status] || 0) + 1;
   }
+  const match = band ? rows.filter((r) => r.band === band) : rows;
+  const end = offset + limit;
+  const next = end < match.length ? end : null;
   return {
-    total: rows.length, bands, statuses,
-    results: rows.slice(0, MAX_ROWS).map((r) => ({ email: r.email, status: r.status, band: r.band, ...known(r, ROW_FACTS) })),
-    ...(rows.length > MAX_ROWS ? { note: `Only the first ${MAX_ROWS} rows are shown. Export the full CSV from the SMTPing dashboard.` } : {}),
+    total: rows.length,
+    bands,
+    statuses,
+    ...(band ? { band, matching: match.length } : {}),
+    offset,
+    next_offset: next,
+    results: match.slice(offset, end).map((r) => ({ email: r.email, status: r.status, band: r.band, ...known(r, ROW_FACTS) })),
+    ...(next != null ? { note: `Rows ${offset + 1} to ${end} of ${match.length}. For the next ones, call get_bulk_job with this job_id${band ? `, band ${band}` : ''} and offset ${next}.` } : {}),
   };
 }
 
@@ -270,6 +289,20 @@ async function listJobs(s, a) {
   };
 }
 
+const invalid = (message) => Object.assign(new Error(message), { rpc: -32602 });
+
+function pageArgs(a) {
+  const int = (v, n, min, max, def) => {
+    if (v === undefined || v === null || v === '') return def;
+    const x = Number(v);
+    if (!Number.isInteger(x) || x < min || x > max) throw invalid(`${n} must be a whole number ${max === Infinity ? `from ${min}` : `between ${min} and ${max}`}`);
+    return x;
+  };
+  const band = a.band || undefined;
+  if (band && !BANDS.includes(band)) throw invalid(`band must be one of: ${BANDS.join(', ')}`);
+  return { offset: int(a.offset, 'offset', 0, Infinity, 0), limit: int(a.limit, 'limit', 1, MAX_ROWS, MAX_ROWS), band };
+}
+
 async function run(name, a, k) {
   const s = new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 8500, maxRetries: 1 });
   const need = (v, n) => { if (v === undefined || v === null || v === '') throw Object.assign(new Error(`Missing argument: ${n}`), { rpc: -32602 }); };
@@ -302,9 +335,10 @@ async function run(name, a, k) {
     case 'get_credits': return s.credits();
     case 'get_bulk_job': {
       need(a.job_id, 'job_id');
+      const page = pageArgs(a);
       const st = await s.bulk.get(String(a.job_id));
       if (st.status !== 'Succeeded') return progressOf({ ...st, jobId: String(a.job_id) });
-      return { job_id: a.job_id, status: st.status, total_emails: st.totalEmails ?? null, remaining_emails: 0, ...known(st.summary, JOB_FACTS), ...summarize(await s.bulk.results(String(a.job_id))) };
+      return { job_id: a.job_id, status: st.status, total_emails: st.totalEmails ?? null, remaining_emails: 0, ...known(st.summary, JOB_FACTS), ...summarize(await s.bulk.results(String(a.job_id)), page) };
     }
     case 'list_bulk_jobs': return listJobs(s, a);
     case 'cancel_bulk_job': {
@@ -318,6 +352,28 @@ async function run(name, a, k) {
         message: r?.message ?? null,
         next: r?.status === 'Failed' ? 'Closed before any check. Nothing was charged.' : 'Call get_bulk_job with this job_id: once Succeeded it returns the addresses checked.',
       };
+    }
+    case 'verify_text': {
+      if (typeof a.content !== 'string') throw invalid('Missing argument: content (a string)');
+      if (!a.content.replace(/^\uFEFF/, '').trim()) throw new Error('The content is empty. No ping was used.');
+      const { emails, found } = extractEmails(a.content);
+      if (!emails.length) throw new Error('No email address found in the content. No ping was used.');
+      let job;
+      try {
+        // No retry: a second try could start, and charge, the list twice.
+        job = await new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 8500, maxRetries: 0 }).bulk.create(emails);
+      } catch (e) {
+        if ((!e.status || e.status >= 500) && e.name !== 'ValidationError') e.message += '. The list may have started: call list_bulk_jobs before trying again.';
+        throw e;
+      }
+      const started = { job_id: job.jobId, total_emails: job.totalEmails, duplicates_removed: found - emails.length };
+      try {
+        const rows = await s.bulk.wait(job.jobId, { timeout: WAIT_MS - 1500, interval: 1500 });
+        return { ...started, status: 'Succeeded', ...summarize(rows, { limit: TEXT_ROWS }) };
+      } catch (e) {
+        if (e.name === 'JobFailedError') throw e; // anything else: the job goes on, keep its job_id
+        return { ...started, status: 'Processing', next: 'Still running. Call get_bulk_job with this job_id in about a minute. Do not send the content again.' };
+      }
     }
     case 'verify_list': {
       const emails = Array.isArray(a.emails) ? a.emails.map(String) : [];
@@ -347,7 +403,7 @@ async function handle(m, k, base) {
         protocolVersion: PROTOCOLS.includes(v) ? v : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'smtping', title: 'SMTPing Email Verification', version: VERSION, websiteUrl: 'https://smtping.com', icons: [{ src: base + '/icon-512.png', mimeType: 'image/png', sizes: ['512x512'] }, { src: base + '/icon-192.png', mimeType: 'image/png', sizes: ['192x192'] }] },
-        instructions: 'SMTPing verifies email addresses before you send. Use verify_email for one address and verify_list for several. Results come in three bands: safe (send), avoid (remove) and judgement (your call). Unknown results are never charged.',
+        instructions: 'SMTPing verifies email addresses before you send. Use verify_email for one address, verify_text for a file or a pasted text, and verify_list for a few addresses. Results come in three bands: safe (send), avoid (remove) and judgement (your call). Unknown results are never charged.',
       });
     }
     case 'ping': return ok({});

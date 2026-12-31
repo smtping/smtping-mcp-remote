@@ -12,17 +12,24 @@ Transport: Streamable HTTP (stateless, JSON responses). Auth: OAuth 2.1 with PKC
 
 | Tool | What it does | Cost |
 | --- | --- | --- |
-| `verify_email` | Verifies one address: status plus band (safe, avoid, judgement) | 1 credit |
-| `verify_list` | Bulk job, deduplicated, up to 100,000 addresses | 1 credit per unique address |
-| `get_bulk_job` | Progress (processed, total, remaining, counts so far) and results of a bulk job | free |
+| `verify_email` | Verifies one address: status plus band (safe, avoid, judgement) | 1 ping |
+| `verify_list` | Bulk job, deduplicated, up to 100,000 addresses | 1 ping per unique address |
+| `verify_text` | Verifies every address found in raw text or CSV content, duplicates removed | 1 ping per unique address |
+| `get_bulk_job` | Progress (processed, total, remaining, counts so far) and results of a bulk job, up to 1,000 rows per call (`offset`, `limit`, `band`) | free |
 | `cancel_bulk_job` | Cancel a bulk job: what was checked stays charged, the rest comes back unknown and free | free |
 | `list_bulk_jobs` | Your bulk jobs from every source (dashboard, API, MCP, integrations), newest first: how far along is my list? | free |
-| `check_threat` | One lookup in the spamtrap, disposable, spambot or complainer list | 1 credit |
-| `verify_offline` | Pre-send check from SMTPing data only (lists, MX, earlier verdict), no SMTP | 1 credit for a reject or earlier verdict, free when unknown |
-| `check_catchall` | Is this domain catch-all? Cached per domain | 1 credit, free when cached or unknown |
-| `get_credits` | Remaining credits and plan | free |
+| `check_threat` | One lookup in the spamtrap, disposable, spambot or complainer list | 1 ping |
+| `verify_offline` | Pre-send check from SMTPing data only (lists, MX, earlier verdict), no SMTP | 1 ping for a reject or earlier verdict, free when unknown |
+| `check_catchall` | Is this domain catch-all? Cached per domain | 1 ping, free when cached or unknown |
+| `get_credits` | Remaining pings and plan | free |
 
-Unknown results are never charged; 25 free credits per day per account.
+Unknown results and addresses on your own allow list are never charged; 25 free pings per day per account.
+
+### Large lists
+
+- `verify_text` takes the content as it is: any columns, one address per line or free text. For a file too large for one call, split it and call once per part.
+- `get_bulk_job` returns up to 1,000 rows. While `next_offset` is not null, call it again with `offset` = `next_offset`. `band` keeps only the safe, avoid or judgement rows.
+- To read a file from disk or write the results to a CSV, use the local server.
 
 ## Connect
 

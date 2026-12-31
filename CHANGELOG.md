@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+
+- `verify_text`: verifies every address found in raw text or CSV content (`content`) as one bulk job. Duplicates are removed. An empty content or a content with no address costs nothing.
+- `get_bulk_job`: `offset`, `limit` (1 to 1000) and `band` (safe, avoid or judgement), and `next_offset` in the answer. Every row of a list can now be read, whatever its size. Calls without them work as before.
+- Status `allowlisted`, in the `safe` band: the address is on your own allow list. Free.
+
+### Changed
+
+- The texts say ping instead of credit. Tool names and fields are the same.
+
 ## 1.3.0
 
 ### Added

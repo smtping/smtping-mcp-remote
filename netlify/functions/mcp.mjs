@@ -3,7 +3,7 @@
 import { Smtping } from '@smtping/sdk';
 import { extractEmails } from '../../lib/emails.mjs';
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const MAX_ROWS = 1000;
 const TEXT_ROWS = 100; // rows shown right after verify_text; the rest through get_bulk_job
 const WAIT_MS = 7000; // Netlify synchronous functions stop at 10 s.
@@ -303,6 +303,16 @@ function pageArgs(a) {
   return { offset: int(a.offset, 'offset', 0, Infinity, 0), limit: int(a.limit, 'limit', 1, MAX_ROWS, MAX_ROWS), band };
 }
 
+// One try only: after a lost answer, a second one could start, and charge, the same list twice.
+async function createList(emails, k) {
+  try {
+    return await new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 8500, maxRetries: 0 }).bulk.create(emails);
+  } catch (e) {
+    if ((!e.status || e.status >= 500) && e.name !== 'ValidationError') e.message += '. The list may have started: call list_bulk_jobs before trying again.';
+    throw e;
+  }
+}
+
 async function run(name, a, k) {
   const s = new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 8500, maxRetries: 1 });
   const need = (v, n) => { if (v === undefined || v === null || v === '') throw Object.assign(new Error(`Missing argument: ${n}`), { rpc: -32602 }); };
@@ -316,7 +326,7 @@ async function run(name, a, k) {
         return await fast.verify(email);
       } catch (e) {
         if (e.status && e.status < 500 && e.status !== 408) throw e;
-        const job = await s.bulk.create([email]);
+        const job = await createList([email], k);
         try {
           return { email, ...summarize(await s.bulk.wait(job.jobId, { timeout: 1800, interval: 600 })) };
         } catch (w) {
@@ -358,14 +368,7 @@ async function run(name, a, k) {
       if (!a.content.replace(/^\uFEFF/, '').trim()) throw new Error('The content is empty. No ping was used.');
       const { emails, found } = extractEmails(a.content);
       if (!emails.length) throw new Error('No email address found in the content. No ping was used.');
-      let job;
-      try {
-        // No retry: a second try could start, and charge, the list twice.
-        job = await new Smtping({ apiKey: k, userAgent: `smtping-mcp-remote/${VERSION}`, timeout: 8500, maxRetries: 0 }).bulk.create(emails);
-      } catch (e) {
-        if ((!e.status || e.status >= 500) && e.name !== 'ValidationError') e.message += '. The list may have started: call list_bulk_jobs before trying again.';
-        throw e;
-      }
+      const job = await createList(emails, k);
       const started = { job_id: job.jobId, total_emails: job.totalEmails, duplicates_removed: found - emails.length };
       try {
         const rows = await s.bulk.wait(job.jobId, { timeout: WAIT_MS - 1500, interval: 1500 });
@@ -379,7 +382,7 @@ async function run(name, a, k) {
       const emails = Array.isArray(a.emails) ? a.emails.map(String) : [];
       if (!emails.length) throw Object.assign(new Error('emails must be a non-empty array'), { rpc: -32602 });
       if (emails.length <= 10) return summarize(await s.verifyMany(emails));
-      const job = await s.bulk.create(emails);
+      const job = await createList(emails, k);
       try {
         return { job_id: job.jobId, ...summarize(await s.bulk.wait(job.jobId, { timeout: WAIT_MS - 1500, interval: 1500 })) };
       } catch (e) {
